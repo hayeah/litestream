@@ -830,6 +830,20 @@ func (r *Replica) follow(ctx context.Context, outputPath string, lastTXID ltx.TX
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
+	// Track the last durably applied TXID so an optional notifier can read
+	// it at (re)connect time from its own goroutine.
+	applied := new(atomic.Uint64)
+	applied.Store(uint64(lastTXID))
+
+	// Advisory notifications: when the replica client supports position
+	// notifications, wake early on remote changes. Correctness is owned by
+	// the periodic ticker; a broken stream only degrades latency.
+	var positions <-chan Position
+	if notifier, ok := r.Client.(PositionNotifier); ok {
+		positions = notifier.Positions(ctx, func() ltx.TXID { return ltx.TXID(applied.Load()) })
+		r.Logger().Info("follow: position notifications enabled")
+	}
+
 	var consecutiveErrors int
 	for {
 		select {
@@ -837,24 +851,35 @@ func (r *Replica) follow(ctx context.Context, outputPath string, lastTXID ltx.TX
 			r.Logger().Info("follow mode stopped")
 			return nil
 		case <-ticker.C:
-			newTXID, err := r.applyNewLTXFiles(ctx, f, lastTXID, pageSize)
-			if err != nil {
-				if ctx.Err() != nil {
-					r.Logger().Info("follow mode stopped")
-					return nil
-				}
-				consecutiveErrors++
-				r.Logger().Error("follow: error applying updates", "err", err, "consecutive_errors", consecutiveErrors)
+		case _, ok := <-positions:
+			if !ok {
+				// Closed on ctx cancellation; the ticker remains armed.
+				positions = nil
 				continue
 			}
-			if newTXID > lastTXID {
-				if err := WriteTXIDFile(outputPath, newTXID); err != nil {
-					return fmt.Errorf("write txid file: %w", err)
-				}
-				r.Logger().Info("follow: applied updates", "from_txid", lastTXID, "to_txid", newTXID)
-				lastTXID = newTXID
-				consecutiveErrors = 0
+		}
+
+		newTXID, err := r.applyNewLTXFiles(ctx, f, lastTXID, pageSize)
+		if err != nil {
+			if ctx.Err() != nil {
+				r.Logger().Info("follow mode stopped")
+				return nil
 			}
+			if errors.Is(err, ErrReplicaInvalidated) {
+				return fmt.Errorf("follow: %w", err)
+			}
+			consecutiveErrors++
+			r.Logger().Error("follow: error applying updates", "err", err, "consecutive_errors", consecutiveErrors)
+			continue
+		}
+		if newTXID > lastTXID {
+			if err := WriteTXIDFile(outputPath, newTXID); err != nil {
+				return fmt.Errorf("write txid file: %w", err)
+			}
+			r.Logger().Info("follow: applied updates", "from_txid", lastTXID, "to_txid", newTXID)
+			lastTXID = newTXID
+			applied.Store(uint64(lastTXID))
+			consecutiveErrors = 0
 		}
 	}
 }
