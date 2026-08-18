@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"strings"
-	"time"
 
 	"github.com/benbjohnson/litestream"
 	"github.com/benbjohnson/litestream/httpreplica"
@@ -44,11 +43,11 @@ func prepareHTTPFollow(ctx context.Context, hc *httpreplica.ReplicaClient, opt *
 	return nil
 }
 
-// moveAsideStale renames a database and its sidecar files with a timestamped
-// suffix so a fresh materialization can be built without mixing histories.
-// The old database remains on disk for inspection or manual recovery.
+// moveAsideStale renames a database and its sidecar files into a single
+// ".stale" slot so a fresh materialization can be built without mixing
+// histories. Exactly one previous generation is retained for inspection;
+// rebootstrapping repeatedly cannot grow disk usage without bound.
 func moveAsideStale(path string) error {
-	suffix := fmt.Sprintf(".stale-%d", time.Now().Unix())
 	for _, p := range []string{path, path + "-txid", path + "-feed", path + "-wal", path + "-shm", path + "-journal"} {
 		if _, err := os.Stat(p); err != nil {
 			if os.IsNotExist(err) {
@@ -56,7 +55,10 @@ func moveAsideStale(path string) error {
 			}
 			return fmt.Errorf("stat %s: %w", p, err)
 		}
-		if err := os.Rename(p, p+suffix); err != nil {
+		if err := os.Remove(p + ".stale"); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("drop previous stale %s: %w", p, err)
+		}
+		if err := os.Rename(p, p+".stale"); err != nil {
 			return fmt.Errorf("move stale %s: %w", p, err)
 		}
 	}

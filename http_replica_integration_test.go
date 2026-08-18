@@ -487,3 +487,55 @@ func TestHTTPReplica_Follow_FeedIdentityChange(t *testing.T) {
 		t.Fatal("follow did not stop after the feed identity changed")
 	}
 }
+
+// TestHTTPReplica_Follow_ResumeRejectedSentinel asserts that follow-mode
+// resume validation failures carry ErrFollowResumeRejected, which the CLI
+// uses to rebootstrap a follower instead of wedging in a restart loop
+// (upstream issue #1385 makes this a normal restart condition).
+func TestHTTPReplica_Follow_ResumeRejectedSentinel(t *testing.T) {
+	h := newHTTPFeedTest(t)
+	client := h.NewClient(nil)
+
+	ctx := context.Background()
+
+	// Resume validation only runs against the snapshot level; promote the
+	// L0 snapshot there, as periodic snapshot compaction does in any
+	// long-running replica.
+	fc := file.NewReplicaClient(h.ReplicaDir)
+	rc, err := fc.OpenLTXFile(ctx, 0, 1, 1, 0, 0)
+	if err != nil {
+		t.Fatalf("open L0 snapshot: %v", err)
+	}
+	if _, err := fc.WriteLTXFile(ctx, litestream.SnapshotLevel, 1, 1, rc); err != nil {
+		t.Fatalf("promote snapshot: %v", err)
+	}
+	_ = rc.Close()
+
+	// Materialize a database, then fake a saved position far ahead of the
+	// latest snapshot, as any L0 applies after the last snapshot would.
+	outputPath := filepath.Join(t.TempDir(), "follower.db")
+	if err := litestream.NewReplicaWithClient(nil, client).Restore(ctx, litestream.RestoreOptions{
+		OutputPath: outputPath,
+	}); err != nil {
+		t.Fatalf("bootstrap restore: %v", err)
+	}
+	if err := litestream.WriteTXIDFile(outputPath, 0x9999); err != nil {
+		t.Fatal(err)
+	}
+
+	// Guard with a deadline: if validation regresses to accepting the
+	// bogus position, follow would otherwise block forever.
+	followCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	err = litestream.NewReplicaWithClient(nil, client).Restore(followCtx, litestream.RestoreOptions{
+		OutputPath:     outputPath,
+		Follow:         true,
+		FollowInterval: 50 * time.Millisecond,
+	})
+	if err == nil {
+		t.Fatal("expected resume rejection, got nil (follow entered or deadline hit)")
+	}
+	if !errors.Is(err, litestream.ErrFollowResumeRejected) {
+		t.Fatalf("expected ErrFollowResumeRejected, got: %v", err)
+	}
+}

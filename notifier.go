@@ -14,6 +14,14 @@ import (
 // detect an identity change.
 var ErrReplicaInvalidated = errors.New("replica invalidated; rebootstrap required")
 
+// ErrFollowResumeRejected indicates that a follow-mode restore found an
+// existing database whose saved position cannot be validated against the
+// remote history. Note that a saved TXID ahead of the latest periodic
+// snapshot is a normal state after any L0 apply, but the resume validation
+// rejects it (upstream issue #1385); supervisors of long-lived followers may
+// treat this error as a safe-rebootstrap condition instead of a fatal one.
+var ErrFollowResumeRejected = errors.New("follow resume rejected")
+
 // Position is an advisory remote feed position.
 type Position struct {
 	FeedID string   `json:"feed_id"`

@@ -24,3 +24,14 @@ var (
 		Help: "Number of SSE position stream reconnections",
 	})
 )
+
+var rebootstrapsCounter = promauto.NewCounterVec(prometheus.CounterOpts{
+	Name: "litestream_http_follow_rebootstraps_total",
+	Help: "Count of follower rebootstraps by reason.",
+}, []string{"reason"})
+
+// CountRebootstrap records a follower rebootstrap. The reason must be a
+// bounded enum value (e.g. "feed_changed", "resume_rejected").
+func CountRebootstrap(reason string) {
+	rebootstrapsCounter.WithLabelValues(reason).Inc()
+}

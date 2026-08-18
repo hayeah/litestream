@@ -628,7 +628,7 @@ func (r *Replica) Restore(ctx context.Context, opt RestoreOptions) (err error) {
 				return fmt.Errorf("read txid file for crash recovery: %w", readErr)
 			}
 			if txid == 0 {
-				return fmt.Errorf("cannot resume follow mode: database exists but no -txid file found; delete the database to re-restore: %s", opt.OutputPath)
+				return fmt.Errorf("cannot resume follow mode: database exists but no -txid file found; delete the database to re-restore: %s: %w", opt.OutputPath, ErrFollowResumeRejected)
 			}
 			// Validate saved TXID is still reachable. If the earliest snapshot
 			// starts after our saved TXID, retention has pruned the history
@@ -650,10 +650,10 @@ func (r *Replica) Restore(ctx context.Context, opt RestoreOptions) (err error) {
 
 			if latestSnapshot != nil {
 				if latestSnapshot.MinTXID > txid {
-					return fmt.Errorf("cannot resume follow mode: saved TXID %s is behind the earliest snapshot (min TXID %s); replica history has been pruned -- delete %s and %s-txid to re-restore", txid, latestSnapshot.MinTXID, opt.OutputPath, opt.OutputPath)
+					return fmt.Errorf("cannot resume follow mode: saved TXID %s is behind the earliest snapshot (min TXID %s); replica history has been pruned -- delete %s and %s-txid to re-restore: %w", txid, latestSnapshot.MinTXID, opt.OutputPath, opt.OutputPath, ErrFollowResumeRejected)
 				}
 				if txid > latestSnapshot.MaxTXID {
-					return fmt.Errorf("cannot resume follow mode: saved TXID %s is ahead of latest snapshot (max TXID %s); delete %s and %s-txid to re-restore", txid, latestSnapshot.MaxTXID, opt.OutputPath, opt.OutputPath)
+					return fmt.Errorf("cannot resume follow mode: saved TXID %s is ahead of latest snapshot (max TXID %s); delete %s and %s-txid to re-restore: %w", txid, latestSnapshot.MaxTXID, opt.OutputPath, opt.OutputPath, ErrFollowResumeRejected)
 				}
 			}
 

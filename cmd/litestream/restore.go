@@ -146,16 +146,33 @@ func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
 		return nil
 	}
 
+	_, isHTTP := r.Client.(*httpreplica.ReplicaClient)
 	for {
 		err := c.runRestore(ctx, r, opt, *force, *ifReplicaExists, *jsonOutput, *integrityCheck, followIntervalSet)
-		if err == nil || !opt.Follow || !errors.Is(err, litestream.ErrReplicaInvalidated) {
+		if err == nil || !opt.Follow {
 			return err
 		}
 
-		// The remote feed identity changed (e.g. a deliberate history
-		// reset). Move the stale materialization aside and rebootstrap
-		// from a fresh snapshot; never mix histories.
-		slog.Warn("feed identity changed; moving stale database aside and rebootstrapping", "path", opt.OutputPath, "err", err)
+		// Two conditions trigger a safe rebootstrap of an HTTP follower:
+		// the remote feed identity changed (deliberate history reset), or
+		// the resume validation rejected the saved position (upstream
+		// issue #1385 makes this a normal restart condition whenever L0
+		// applies ran after the last periodic snapshot). Both move the
+		// stale materialization aside and restore fresh; histories are
+		// never mixed and the previous database is retained in the
+		// single .stale slot.
+		var reason string
+		switch {
+		case errors.Is(err, litestream.ErrReplicaInvalidated):
+			reason = "feed_changed"
+		case isHTTP && errors.Is(err, litestream.ErrFollowResumeRejected):
+			reason = "resume_rejected"
+		default:
+			return err
+		}
+
+		httpreplica.CountRebootstrap(reason)
+		slog.Warn("rebootstrapping follower from a fresh snapshot", "reason", reason, "path", opt.OutputPath, "err", err)
 		if err := moveAsideStale(opt.OutputPath); err != nil {
 			return err
 		}
