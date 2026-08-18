@@ -15,6 +15,7 @@ import (
 	"github.com/superfly/ltx"
 
 	"github.com/benbjohnson/litestream"
+	"github.com/benbjohnson/litestream/httpreplica"
 	"github.com/benbjohnson/litestream/internal"
 )
 
@@ -37,6 +38,7 @@ func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
 	force := fs.Bool("force", false, "overwrite existing output database")
 	jsonOutput := fs.Bool("json", false, "output raw JSON")
 	fs.BoolVar(&opt.Follow, "f", false, "follow mode")
+	authFlag := fs.String("auth", "", "auth mode for http/https replica URLs: none or bearer (bearer reads LITESTREAM_HTTP_TOKEN)")
 	fs.DurationVar(&opt.FollowInterval, "follow-interval", opt.FollowInterval, "polling interval for follow mode")
 	integrityCheck := fs.String("integrity-check", "none", "post-restore integrity check: none, quick, or full")
 	fs.Usage = c.Usage
@@ -50,6 +52,13 @@ func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
 	} else if fs.NArg() > 1 {
 		return fmt.Errorf("too many arguments")
 	}
+
+	followIntervalSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "follow-interval" {
+			followIntervalSet = true
+		}
+	})
 
 	logOutput := os.Stdout
 	if *jsonOutput {
@@ -97,13 +106,16 @@ func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
 		if *configPath != "" {
 			return fmt.Errorf("cannot specify a replica URL and the -config flag")
 		}
-		if r, err = c.loadFromURL(ctx, fs.Arg(0), *ifDBNotExists, &opt); errors.Is(err, errSkipDBExists) {
+		if r, err = c.loadFromURL(ctx, fs.Arg(0), *authFlag, *ifDBNotExists, &opt); errors.Is(err, errSkipDBExists) {
 			slog.Info("database already exists, skipping")
 			return nil
 		} else if err != nil {
 			return err
 		}
 	} else {
+		if *authFlag != "" {
+			return fmt.Errorf("-auth is only valid with a replica URL; use the replica's auth block in the config file")
+		}
 		if *configPath == "" {
 			*configPath = DefaultConfigPath()
 		}
@@ -134,8 +146,37 @@ func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
 		return nil
 	}
 
+	for {
+		err := c.runRestore(ctx, r, opt, *force, *ifReplicaExists, *jsonOutput, *integrityCheck, followIntervalSet)
+		if err == nil || !opt.Follow || !errors.Is(err, litestream.ErrReplicaInvalidated) {
+			return err
+		}
+
+		// The remote feed identity changed (e.g. a deliberate history
+		// reset). Move the stale materialization aside and rebootstrap
+		// from a fresh snapshot; never mix histories.
+		slog.Warn("feed identity changed; moving stale database aside and rebootstrapping", "path", opt.OutputPath, "err", err)
+		if err := moveAsideStale(opt.OutputPath); err != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(5 * time.Second):
+		}
+	}
+}
+
+// runRestore performs a single restore (or restore-follow) attempt.
+func (c *RestoreCommand) runRestore(ctx context.Context, r *litestream.Replica, opt litestream.RestoreOptions, force, ifReplicaExists, jsonOutput bool, integrityCheck string, followIntervalSet bool) error {
+	if hc, ok := r.Client.(*httpreplica.ReplicaClient); ok {
+		if err := prepareHTTPFollow(ctx, hc, &opt, followIntervalSet); err != nil {
+			return err
+		}
+	}
+
 	if !opt.Follow {
-		if err := c.prepareOutputPath(opt.OutputPath, *force); err != nil {
+		if err := c.prepareOutputPath(opt.OutputPath, force); err != nil {
 			return err
 		}
 	}
@@ -143,7 +184,7 @@ func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
 	txid := c.restoreTXID(ctx, r, opt)
 	start := time.Now()
 	if err := r.Restore(ctx, opt); errors.Is(err, litestream.ErrTxNotAvailable) {
-		if *ifReplicaExists {
+		if ifReplicaExists {
 			slog.Info("no matching backups found")
 			return nil
 		}
@@ -151,13 +192,13 @@ func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
 	} else if err != nil {
 		return err
 	}
-	if *jsonOutput {
+	if jsonOutput {
 		output, err := json.MarshalIndent(RestoreResult{
 			DBPath:         opt.OutputPath,
 			Replica:        r.Client.Type(),
 			TXID:           txid,
 			DurationMS:     time.Since(start).Milliseconds(),
-			IntegrityCheck: *integrityCheck,
+			IntegrityCheck: integrityCheck,
 		}, "", "  ")
 		if err != nil {
 			return fmt.Errorf("failed to format response: %w", err)
@@ -297,7 +338,7 @@ func (c *RestoreCommand) prepareOutputPath(path string, force bool) error {
 }
 
 // loadFromURL creates a replica & updates the restore options from a replica URL.
-func (c *RestoreCommand) loadFromURL(ctx context.Context, replicaURL string, ifDBNotExists bool, opt *litestream.RestoreOptions) (*litestream.Replica, error) {
+func (c *RestoreCommand) loadFromURL(ctx context.Context, replicaURL, authMode string, ifDBNotExists bool, opt *litestream.RestoreOptions) (*litestream.Replica, error) {
 	if opt.OutputPath == "" {
 		return nil, &usageError{
 			message: "-o is required when restoring from a replica URL",
@@ -311,12 +352,21 @@ func (c *RestoreCommand) loadFromURL(ctx context.Context, replicaURL string, ifD
 	}
 
 	syncInterval := litestream.DefaultSyncInterval
-	r, err := NewReplicaFromConfig(&ReplicaConfig{
+	rc := &ReplicaConfig{
 		URL: replicaURL,
 		ReplicaSettings: ReplicaSettings{
 			SyncInterval: &syncInterval,
 		},
-	}, nil)
+	}
+	if typ := litestream.ReplicaTypeFromURL(replicaURL); typ == "http" || typ == "https" {
+		if authMode == "" {
+			return nil, fmt.Errorf("http/https replica URLs require -auth (none or bearer)")
+		}
+		rc.Auth = &AuthConfig{Type: authMode, Token: os.Getenv("LITESTREAM_HTTP_TOKEN")}
+	} else if authMode != "" {
+		return nil, fmt.Errorf("-auth is only valid for http/https replica URLs")
+	}
+	r, err := NewReplicaFromConfig(rc, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -413,6 +463,11 @@ Arguments:
 
 	-follow-interval DURATION
 	    Polling interval for follow mode.
+	    Defaults to 30s for http/https replicas, 1s otherwise.
+
+	-auth MODE
+	    Auth mode for http/https replica URLs: none or bearer.
+	    Required for http/https. Bearer reads LITESTREAM_HTTP_TOKEN.
 	    Defaults to 1s.
 
 	-parallelism NUM
