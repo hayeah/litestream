@@ -20,6 +20,7 @@ import (
 	"github.com/benbjohnson/litestream/abs"
 	"github.com/benbjohnson/litestream/file"
 	"github.com/benbjohnson/litestream/gs"
+	"github.com/benbjohnson/litestream/httpfeed"
 	"github.com/benbjohnson/litestream/internal"
 	"github.com/benbjohnson/litestream/nats"
 	"github.com/benbjohnson/litestream/oss"
@@ -44,6 +45,9 @@ type ReplicateCommand struct {
 
 	// Server for IPC control commands.
 	Server *litestream.Server
+
+	// Read-only HTTP LTX feed server.
+	FeedServer *httpfeed.Server
 
 	// Manages the set of databases & compaction levels.
 	Store *litestream.Store
@@ -297,6 +301,24 @@ func (c *ReplicateCommand) Run(ctx context.Context) (err error) {
 			"hint", "idle databases that stop receiving writes will not generate new snapshots and may lose backup coverage if cloud retention expires")
 	}
 
+	// Start the read-only HTTP LTX feed server if configured.
+	if c.Config.Feed != nil {
+		srv, err := newFeedServerFromConfig(c.Config.Feed, c.Store)
+		if err != nil {
+			if closeErr := c.Store.Close(ctx); closeErr != nil {
+				slog.Error("failed to close store after feed server failure", "error", closeErr)
+			}
+			return fmt.Errorf("cannot configure feed server: %w", err)
+		}
+		if err := srv.Start(ctx); err != nil {
+			if closeErr := c.Store.Close(ctx); closeErr != nil {
+				slog.Error("failed to close store after feed server failure", "error", closeErr)
+			}
+			return fmt.Errorf("cannot start feed server: %w", err)
+		}
+		c.FeedServer = srv
+	}
+
 	// Start control server if socket is enabled
 	if c.Config.Socket.Enabled {
 		c.Server = litestream.NewServer(c.Store)
@@ -442,6 +464,11 @@ func (c *ReplicateCommand) Close(ctx context.Context) error {
 	if c.Server != nil {
 		if err := c.Server.Close(); err != nil {
 			slog.Error("error closing control server", "error", err)
+		}
+	}
+	if c.FeedServer != nil {
+		if err := c.FeedServer.Close(); err != nil {
+			slog.Error("error closing feed server", "error", err)
 		}
 	}
 	if c.Store != nil {

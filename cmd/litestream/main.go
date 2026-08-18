@@ -305,6 +305,9 @@ type Config struct {
 	// List of databases to manage.
 	DBs []*DBConfig `yaml:"dbs"`
 
+	// Read-only HTTP LTX feed server.
+	Feed *FeedServerConfig `yaml:"feed"`
+
 	// Subcommand to execute during replication.
 	// Litestream will shutdown when subcommand exits.
 	Exec string `yaml:"exec"`
@@ -1328,6 +1331,13 @@ type ReplicaConfig struct {
 	Name string `yaml:"name"` // Deprecated
 	Path string `yaml:"path"`
 	URL  string `yaml:"url"`
+
+	// HTTP replica settings. Auth is required for http/https replicas;
+	// the only supported type is the explicit "none" acknowledgment.
+	Auth         *AuthConfig    `yaml:"auth"`
+	FeedID       string         `yaml:"feed-id"` // optional expected feed identity
+	Notify       *bool          `yaml:"notify"`
+	PollInterval *time.Duration `yaml:"poll-interval"`
 }
 
 // NewReplicaFromConfig instantiates a replica for a DB based on a config.
@@ -1390,6 +1400,10 @@ func NewReplicaFromConfig(c *ReplicaConfig, db *litestream.DB) (_ *litestream.Re
 		}
 	case "oss":
 		if r.Client, err = newOSSReplicaClientFromConfig(c, r); err != nil {
+			return nil, err
+		}
+	case "http", "https":
+		if r.Client, err = newHTTPReplicaClientFromConfig(c); err != nil {
 			return nil, err
 		}
 	default:

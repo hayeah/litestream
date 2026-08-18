@@ -15,6 +15,7 @@ import (
 	"github.com/superfly/ltx"
 
 	"github.com/benbjohnson/litestream"
+	"github.com/benbjohnson/litestream/httpreplica"
 	"github.com/benbjohnson/litestream/internal"
 )
 
@@ -37,6 +38,7 @@ func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
 	force := fs.Bool("force", false, "overwrite existing output database")
 	jsonOutput := fs.Bool("json", false, "output raw JSON")
 	fs.BoolVar(&opt.Follow, "f", false, "follow mode")
+	authFlag := fs.String("auth", "", "auth acknowledgment for http/https replica URLs; the only supported value is \"none\"")
 	fs.DurationVar(&opt.FollowInterval, "follow-interval", opt.FollowInterval, "polling interval for follow mode")
 	integrityCheck := fs.String("integrity-check", "none", "post-restore integrity check: none, quick, or full")
 	fs.Usage = c.Usage
@@ -50,6 +52,13 @@ func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
 	} else if fs.NArg() > 1 {
 		return fmt.Errorf("too many arguments")
 	}
+
+	followIntervalSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "follow-interval" {
+			followIntervalSet = true
+		}
+	})
 
 	logOutput := os.Stdout
 	if *jsonOutput {
@@ -97,13 +106,16 @@ func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
 		if *configPath != "" {
 			return fmt.Errorf("cannot specify a replica URL and the -config flag")
 		}
-		if r, err = c.loadFromURL(ctx, fs.Arg(0), *ifDBNotExists, &opt); errors.Is(err, errSkipDBExists) {
+		if r, err = c.loadFromURL(ctx, fs.Arg(0), *authFlag, *ifDBNotExists, &opt); errors.Is(err, errSkipDBExists) {
 			slog.Info("database already exists, skipping")
 			return nil
 		} else if err != nil {
 			return err
 		}
 	} else {
+		if *authFlag != "" {
+			return fmt.Errorf("-auth is only valid with a replica URL; use the replica's auth block in the config file")
+		}
 		if *configPath == "" {
 			*configPath = DefaultConfigPath()
 		}
@@ -132,6 +144,16 @@ func (c *RestoreCommand) Run(ctx context.Context, args []string) (err error) {
 		}
 		c.printDryRunPlan(plan)
 		return nil
+	}
+
+	// HTTP replicas verify the feed identity up front and default to a
+	// longer follow interval; terminal errors (identity mismatch, resume
+	// rejection) simply exit non-zero. Recovery is an explicit operator
+	// action — never an automatic rebootstrap.
+	if hc, ok := r.Client.(*httpreplica.ReplicaClient); ok {
+		if err := prepareHTTPFollow(ctx, hc, &opt, followIntervalSet); err != nil {
+			return err
+		}
 	}
 
 	if !opt.Follow {
@@ -297,7 +319,7 @@ func (c *RestoreCommand) prepareOutputPath(path string, force bool) error {
 }
 
 // loadFromURL creates a replica & updates the restore options from a replica URL.
-func (c *RestoreCommand) loadFromURL(ctx context.Context, replicaURL string, ifDBNotExists bool, opt *litestream.RestoreOptions) (*litestream.Replica, error) {
+func (c *RestoreCommand) loadFromURL(ctx context.Context, replicaURL, authMode string, ifDBNotExists bool, opt *litestream.RestoreOptions) (*litestream.Replica, error) {
 	if opt.OutputPath == "" {
 		return nil, &usageError{
 			message: "-o is required when restoring from a replica URL",
@@ -311,12 +333,21 @@ func (c *RestoreCommand) loadFromURL(ctx context.Context, replicaURL string, ifD
 	}
 
 	syncInterval := litestream.DefaultSyncInterval
-	r, err := NewReplicaFromConfig(&ReplicaConfig{
+	rc := &ReplicaConfig{
 		URL: replicaURL,
 		ReplicaSettings: ReplicaSettings{
 			SyncInterval: &syncInterval,
 		},
-	}, nil)
+	}
+	if typ := litestream.ReplicaTypeFromURL(replicaURL); typ == "http" || typ == "https" {
+		if authMode == "" {
+			return nil, fmt.Errorf("http/https replica URLs require -auth none")
+		}
+		rc.Auth = &AuthConfig{Type: authMode}
+	} else if authMode != "" {
+		return nil, fmt.Errorf("-auth is only valid for http/https replica URLs")
+	}
+	r, err := NewReplicaFromConfig(rc, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -413,7 +444,11 @@ Arguments:
 
 	-follow-interval DURATION
 	    Polling interval for follow mode.
-	    Defaults to 1s.
+	    Defaults to 30s for http/https replicas, 1s otherwise.
+
+	-auth MODE
+	    Auth acknowledgment for http/https replica URLs.
+	    Required for http/https; the only supported value is "none".
 
 	-parallelism NUM
 	    Determines the number of WAL files downloaded in parallel.

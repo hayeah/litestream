@@ -839,34 +839,69 @@ func (r *Replica) follow(ctx context.Context, outputPath string, lastTXID ltx.TX
 
 	r.Logger().Info("entering follow mode", "output", outputPath, "txid", lastTXID, "interval", interval)
 
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	// When the replica client supports position long-polling, the wait IS
+	// the reconcile interval: the loop reconciles after every return,
+	// whichever way it returned. Otherwise fall back to a plain ticker.
+	waiter, hasWaiter := r.Client.(PositionWaiter)
+	var ticker *time.Ticker
+	if hasWaiter {
+		r.Logger().Info("follow: position long-polling enabled")
+	} else {
+		ticker = time.NewTicker(interval)
+		defer ticker.Stop()
+	}
 
 	var consecutiveErrors int
 	for {
-		select {
-		case <-ctx.Done():
-			r.Logger().Info("follow mode stopped")
-			return nil
-		case <-ticker.C:
-			newTXID, err := r.applyNewLTXFiles(ctx, f, lastTXID, pageSize)
-			if err != nil {
+		if hasWaiter {
+			// The returned TXID is advisory; reconciliation below owns
+			// correctness. A transport error degrades to a plain interval
+			// sleep so a broken position endpoint cannot cause a tight loop.
+			if _, err := waiter.WaitPosition(ctx, lastTXID, interval); err != nil {
 				if ctx.Err() != nil {
 					r.Logger().Info("follow mode stopped")
 					return nil
 				}
-				consecutiveErrors++
-				r.Logger().Error("follow: error applying updates", "err", err, "consecutive_errors", consecutiveErrors)
-				continue
-			}
-			if newTXID > lastTXID {
-				if err := WriteTXIDFile(outputPath, newTXID); err != nil {
-					return fmt.Errorf("write txid file: %w", err)
+				if errors.Is(err, ErrFeedIdentity) {
+					return fmt.Errorf("follow: %w", err)
 				}
-				r.Logger().Info("follow: applied updates", "from_txid", lastTXID, "to_txid", newTXID)
-				lastTXID = newTXID
-				consecutiveErrors = 0
+				r.Logger().Warn("follow: position wait failed", "err", err)
+				select {
+				case <-ctx.Done():
+					r.Logger().Info("follow mode stopped")
+					return nil
+				case <-time.After(interval):
+				}
 			}
+		} else {
+			select {
+			case <-ctx.Done():
+				r.Logger().Info("follow mode stopped")
+				return nil
+			case <-ticker.C:
+			}
+		}
+
+		newTXID, err := r.applyNewLTXFiles(ctx, f, lastTXID, pageSize)
+		if err != nil {
+			if ctx.Err() != nil {
+				r.Logger().Info("follow mode stopped")
+				return nil
+			}
+			if errors.Is(err, ErrFeedIdentity) {
+				return fmt.Errorf("follow: %w", err)
+			}
+			consecutiveErrors++
+			r.Logger().Error("follow: error applying updates", "err", err, "consecutive_errors", consecutiveErrors)
+			continue
+		}
+		if newTXID > lastTXID {
+			if err := WriteTXIDFile(outputPath, newTXID); err != nil {
+				return fmt.Errorf("write txid file: %w", err)
+			}
+			r.Logger().Info("follow: applied updates", "from_txid", lastTXID, "to_txid", newTXID)
+			lastTXID = newTXID
+			consecutiveErrors = 0
 		}
 	}
 }
